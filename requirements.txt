@@ -1,10 +1,15 @@
-streamlit
-anthropic
-bcrypt
-reportlab
-icalendar
-python-dotenv
-requests
-zeep
-psycopg2-binary
-stripe
+# Versiuni fixate = versiunile cu care a fost testată Faza 2 (actualizează-le controlat, nu automat)
+streamlit==1.68.0
+anthropic==2.20.0
+supabase==2.34.1
+bcrypt==5.1.0
+reportlab==5.0.1
+python-dotenv==1.2.3
+requests==2.34.2
+zeep==5.0.0
+psycopg2-binary==2.9.13
+stripe==17.1.0
+pandas==3.0.5
+openpyxl==3.1.5
+schedule==1.2.2
+pytz==2026.6

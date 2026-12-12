@@ -1,8 +1,6 @@
 import os
 import json
-import hmac
-import hashlib
-import base64
+import html
 import time as _time_mod
 import urllib.parse
 from datetime import datetime, timedelta
@@ -12,11 +10,17 @@ import streamlit.components.v1 as components
 import pandas as pd
 import stripe
 
-for k in ["ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "DATABASE_URL", "STRIPE_SECRET_KEY", "RESEND_API_KEY", "RESEND_FROM_EMAIL"]:
-    if k in st.secrets and not os.environ.get(k):
-        os.environ[k] = str(st.secrets[k])
+for k in ["ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "DATABASE_URL", "STRIPE_SECRET_KEY",
+          "RESEND_API_KEY", "RESEND_FROM_EMAIL", "SUPABASE_URL", "SUPABASE_ANON_KEY",
+          "SUPABASE_SERVICE_ROLE_KEY", "APP_PUBLIC_URL"]:
+    try:
+        if k in st.secrets and not os.environ.get(k):
+            os.environ[k] = str(st.secrets[k])
+    except Exception:
+        pass  # fără secrets.toml (ex. server propriu): se folosesc variabilele de mediu
 
 import baza_date
+import autentificare
 import app
 import export_pdf
 import calendar_sync
@@ -105,62 +109,82 @@ components.html(f"""
 """, height=0, width=0)
 
 
-@st.cache_resource
-def _init_db_once():
-    baza_date.init_db()
-    return True
+# ----------------- SESIUNI (token opac, revocabil, păstrat de wrapper) -----------------
+# Wrapper-ul de pe app.errata.ro păstrează tokenul și îl trimite iframe-ului ca ?session=...
+# Aplicația îl citește o singură dată, îl scoate din URL și comunică doar cu originea wrapper-ului.
+WRAPPER_ORIGIN = baza_date._get_secret("APP_PUBLIC_URL", "https://app.errata.ro").rstrip("/")
+REVALIDARE_SESIUNE_SECUNDE = 300
 
 
-_init_db_once()
+def _mesaj_wrapper(payload: dict):
+    components.html(
+        "<script>try{window.top.postMessage(%s, %s);}catch(e){}</script>"
+        % (json.dumps(payload), json.dumps(WRAPPER_ORIGIN)),
+        height=0,
+        width=0,
+    )
 
 
-# ----------------- PERSISTENȚĂ SESIUNE 30 ZILE -----------------
-def _gen_session_token(user_dict: dict) -> str:
-    secret = (os.getenv("DATABASE_URL") or "errata_secret_salt_2026").encode()
-    exp = int(_time_mod.time()) + 30 * 86400
-    raw_payload = json.dumps({
-        "id": user_dict["id"],
-        "email": user_dict["email"],
-        "nume_firma": user_dict["nume_firma"],
-        "exp": exp
-    }, separators=(",", ":"))
-    b64 = base64.urlsafe_b64encode(raw_payload.encode()).decode()
-    sig = hmac.new(secret, b64.encode(), hashlib.sha256).hexdigest()[:24]
-    return f"{b64}.{sig}"
-
-
-def _verify_session_token(token: str):
+def _user_agent() -> str:
     try:
-        if not token or "." not in token:
-            return None
-        b64, sig = token.rsplit(".", 1)
-        secret = (os.getenv("DATABASE_URL") or "errata_secret_salt_2026").encode()
-        expected = hmac.new(secret, b64.encode(), hashlib.sha256).hexdigest()[:24]
-        if not hmac.compare_digest(sig, expected):
-            return None
-        data = json.loads(base64.urlsafe_b64decode(b64.encode()).decode())
-        if int(data.get("exp", 0)) < int(_time_mod.time()):
-            return None
-        return {"id": data["id"], "email": data["email"], "nume_firma": data["nume_firma"]}
+        return str(st.context.headers.get("User-Agent", ""))[:300]
     except Exception:
-        return None
+        return ""
+
+
+def _porneste_sesiune(user: dict, tine_minte: bool):
+    token = autentificare.deschide_sesiune(user["id"], tine_minte, _user_agent())
+    st.session_state.utilizator = user
+    st.session_state.token_sesiune = token
+    st.session_state.sesiune_verificata_la = _time_mod.time()
+    if tine_minte:
+        st.session_state["trimite_token_wrapper"] = token
+
+
+def esc(val) -> str:
+    """Escape pentru orice text afișat cu unsafe_allow_html."""
+    return html.escape(str(val if val is not None else ""), quote=True)
 
 
 if "utilizator" not in st.session_state:
     st.session_state.utilizator = None
 
-if not st.session_state.utilizator and "session" in st.query_params:
-    restored_user = _verify_session_token(st.query_params["session"])
-    if restored_user:
-        st.session_state.utilizator = restored_user
-        st.session_state.keep_logged_in = True
+_qp = st.query_params
+
+# 1) Restaurare sesiune trimisă de wrapper
+if "session" in _qp:
+    _tok = _qp.get("session", "")
+    st.query_params.pop("session", None)
+    if not st.session_state.utilizator:
+        try:
+            _restaurat = autentificare.restaureaza_sesiune(_tok)
+        except Exception as _e:
+            print(f"[sesiune] restaurare: {type(_e).__name__}")
+            _restaurat = None
+        if _restaurat:
+            st.session_state.utilizator = _restaurat
+            st.session_state.token_sesiune = _tok
+            st.session_state.sesiune_verificata_la = _time_mod.time()
+
+# 2) Revalidare periodică: o sesiune revocată (deconectare de pe alt dispozitiv,
+#    schimbare parolă) este închisă și aici în cel mult 5 minute.
+if st.session_state.utilizator and st.session_state.get("token_sesiune"):
+    if _time_mod.time() - st.session_state.get("sesiune_verificata_la", 0) > REVALIDARE_SESIUNE_SECUNDE:
+        if autentificare.sesiune_inca_valida(st.session_state.token_sesiune):
+            st.session_state.sesiune_verificata_la = _time_mod.time()
+        else:
+            st.session_state.utilizator = None
+            st.session_state.token_sesiune = None
+            st.session_state["force_logout_msg"] = True
 
 
 def deconectare():
+    user_cur = st.session_state.utilizator
+    if user_cur:
+        autentificare.inchide_sesiune(user_cur["id"], st.session_state.get("token_sesiune"))
     st.session_state.utilizator = None
-    st.session_state.keep_logged_in = False
+    st.session_state.token_sesiune = None
     st.session_state["force_logout_msg"] = True
-    st.query_params.pop("session", None)
     st.rerun()
 
 
@@ -539,10 +563,60 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 if st.session_state.pop("force_logout_msg", False):
-    components.html("<script>if(window.top){window.top.postMessage({type:'errata_logout'}, '*');}</script>", height=0, width=0)
+    _mesaj_wrapper({"type": "errata_logout"})
+
+# ----------------- LINKURI DIN EMAIL (confirmare cont / resetare parolă) -----------------
+_auth_tip = _qp.get("auth", "")
+_auth_token_hash = _qp.get("token_hash", "")
+
+if _auth_tip == "confirm" and _auth_token_hash:
+    st.query_params.pop("auth", None)
+    st.query_params.pop("token_hash", None)
+    st.query_params.pop("type", None)
+    _u, _err = autentificare.confirma_email(_auth_token_hash)
+    if _u:
+        _porneste_sesiune(_u, tine_minte=True)
+        st.session_state["mesaj_bun_venit"] = "Adresa de email a fost confirmată. Bine ai venit în Errata!"
+        st.rerun()
+    else:
+        st.session_state["mesaj_auth_eroare"] = _err
+
+if _auth_tip == "recovery" and _auth_token_hash:
+    st.session_state["recovery_token_hash"] = _auth_token_hash
+    st.query_params.pop("auth", None)
+    st.query_params.pop("token_hash", None)
+    st.query_params.pop("type", None)
+
+if st.session_state.get("recovery_token_hash") and not st.session_state.utilizator:
+    _, col_rec, _ = st.columns([1, 1.35, 1])
+    with col_rec:
+        st.markdown("### 🔑 Setează o parolă nouă")
+        with st.form("form_parola_noua"):
+            p1 = st.text_input("Parola nouă", type="password", help="Minimum 10 caractere, litere și cifre/simboluri.")
+            p2 = st.text_input("Confirmă parola nouă", type="password")
+            ok_rec = st.form_submit_button("Salvează parola și intră în cont", use_container_width=True)
+        if ok_rec:
+            if p1 != p2:
+                st.error("Parolele nu coincid.")
+            else:
+                with st.spinner("Se salvează parola..."):
+                    _u, _err = autentificare.seteaza_parola_noua(st.session_state["recovery_token_hash"], p1)
+                if _u:
+                    st.session_state.pop("recovery_token_hash", None)
+                    _porneste_sesiune(_u, tine_minte=True)
+                    st.session_state["mesaj_bun_venit"] = "Parola a fost schimbată. Celelalte dispozitive au fost deconectate."
+                    st.rerun()
+                else:
+                    st.error(_err)
+        if st.button("Renunță", key="btn_renunta_recovery"):
+            st.session_state.pop("recovery_token_hash", None)
+            st.rerun()
+    st.stop()
 
 # ----------------- ECRAN AUTENTIFICARE / ÎNREGISTRARE -----------------
 if not st.session_state.utilizator:
+    # Cere wrapper-ului o sesiune salvată (dacă există, reîncarcă iframe-ul cu ?session=)
+    _mesaj_wrapper({"type": "errata_cere_sesiune"})
     st.markdown(f"""
         <div style='text-align: center; margin-top: 28px; margin-bottom: 22px;'>
             <img src="{ERRATA_ICON_DATA_URI}" width="64" height="64" style="border-radius: 16px; box-shadow: 0 8px 20px rgba(15,23,42,0.18); margin-bottom: 10px;" />
@@ -554,48 +628,57 @@ if not st.session_state.utilizator:
 
     _, col_centru, _ = st.columns([1, 1.35, 1])
     with col_centru:
-        tab_login, tab_inregistrare = st.tabs(["🔐 Conectare Cabinet", "📝 Deschide Cont Nou"])
+        if st.session_state.get("mesaj_auth_eroare"):
+            st.error(st.session_state.pop("mesaj_auth_eroare"))
+
+        tab_login, tab_inregistrare, tab_reset = st.tabs(["🔐 Conectare", "📝 Cont nou", "🔑 Am uitat parola"])
 
         with tab_login:
             with st.form("form_login"):
                 email_login = st.text_input("Email profesional", placeholder="avocat@societate.ro")
-                parola_login = st.text_input("Parolă securizată", type="password")
-                remember_me = st.checkbox("Ține-mă minte (30 zile)", value=True, key="chk_remember_me")
+                parola_login = st.text_input("Parolă", type="password")
+                remember_me = st.checkbox("Ține-mă minte pe acest dispozitiv (30 de zile)", value=True, key="chk_remember_me")
                 btn_login = st.form_submit_button("Autentificare în Errata", use_container_width=True)
 
-                if btn_login:
-                    user = baza_date.autentifica_utilizator(email_login, parola_login)
-                    if user:
-                        st.session_state.utilizator = user
-                        st.session_state.keep_logged_in = bool(remember_me)
-                        if remember_me:
-                            st.query_params["session"] = _gen_session_token(user)
-                        st.success("Autentificare reușită!")
-                        st.rerun()
-                    else:
-                        st.error("Credențiale invalide.")
+            if btn_login:
+                with st.spinner("Se verifică datele..."):
+                    user, eroare_login = autentificare.autentifica(email_login, parola_login)
+                if user:
+                    _porneste_sesiune(user, tine_minte=bool(remember_me))
+                    st.rerun()
+                else:
+                    st.error(eroare_login)
 
         with tab_inregistrare:
             with st.form("form_register"):
                 firma_noua = st.text_input("Denumire Societate / Cabinet Avocat", placeholder="ex: Popovici & Asociații SCA")
                 email_nou = st.text_input("Email administrator", placeholder="contact@societate.ro")
-                parola_noua = st.text_input("Parolă cont (minim 8 caractere)", type="password")
-                acord_gdpr = st.checkbox("Accept Termenii de Utilizare și Politica de Confidențialitate (GDPR)")
-                btn_reg = st.form_submit_button("Creează Cont Cabinet (Trial Gratuit)", use_container_width=True)
+                parola_noua = st.text_input(
+                    "Parolă cont",
+                    type="password",
+                    help="Minimum 10 caractere, cu litere și cifre sau simboluri.",
+                )
+                acord_gdpr = st.checkbox("Accept Termenii de Utilizare și Politica de Confidențialitate")
+                btn_reg = st.form_submit_button("Creează cont (perioadă de probă gratuită)", use_container_width=True)
 
-                if btn_reg:
-                    if not (firma_noua and email_nou and parola_noua):
-                        st.error("Toate câmpurile sunt obligatorii.")
-                    elif len(parola_noua) < 8:
-                        st.error("Parola trebuie să conțină minim 8 caractere.")
-                    elif not acord_gdpr:
-                        st.error("Trebuie să accepți Termenii și Politica GDPR pentru a crea contul.")
+            if btn_reg:
+                if not acord_gdpr:
+                    st.error("Pentru a crea contul trebuie să accepți Termenii și Politica de Confidențialitate.")
+                else:
+                    with st.spinner("Se creează contul..."):
+                        succes, msg = autentificare.inregistreaza(firma_noua, email_nou, parola_noua)
+                    if succes:
+                        st.success(msg)
                     else:
-                        succes, msg = baza_date.inregistreaza_companie(firma_noua, email_nou, parola_noua)
-                        if succes:
-                            st.success(msg + " Te poți autentifica acum.")
-                        else:
-                            st.error(msg)
+                        st.error(msg)
+
+        with tab_reset:
+            with st.form("form_reset"):
+                email_reset = st.text_input("Emailul contului", placeholder="avocat@societate.ro")
+                btn_reset = st.form_submit_button("Trimite linkul de resetare", use_container_width=True)
+            if btn_reset:
+                with st.spinner("Se trimite emailul..."):
+                    st.info(autentificare.trimite_resetare_parola(email_reset))
     st.stop()
 
 # ----------------- ECRAN PRINCIPAL DUPĂ LOGIN -----------------
@@ -603,15 +686,12 @@ user = st.session_state.utilizator
 companie_id = user["id"]
 APP_PUBLIC_URL = "https://app.errata.ro"
 
-if st.session_state.get("keep_logged_in", True):
-    tok_curent = _gen_session_token(user)
-    if "session" not in st.query_params:
-        st.query_params["session"] = tok_curent
-    components.html(
-        f"<script>if(window.top){{window.top.postMessage({{type:'errata_session', token:{json.dumps(tok_curent)}}}, '*');}}</script>",
-        height=0,
-        width=0
-    )
+_tok_nou = st.session_state.pop("trimite_token_wrapper", None)
+if _tok_nou:
+    _mesaj_wrapper({"type": "errata_session", "token": _tok_nou})
+
+if st.session_state.get("mesaj_bun_venit"):
+    st.success(st.session_state.pop("mesaj_bun_venit"))
 
 st.sidebar.markdown(f"""
     <div style='padding: 6px 0 14px 0; display: flex; align-items: center; gap: 12px;'>
@@ -623,8 +703,8 @@ st.sidebar.markdown(f"""
     </div>
     <div style='background: #1E293B; padding: 10px 12px; border-radius: 10px; margin-bottom: 12px;'>
         <div style='font-size: 10px; text-transform: uppercase; color: #94A3B8 !important; font-weight: 700;'>CABINET ACTIV</div>
-        <div style='font-size: 15px; font-weight: 700; color: #FFFFFF !important;'>{user['nume_firma']}</div>
-        <div style='font-size: 11px; color: #CBD5E1 !important;'>{user['email']}</div>
+        <div style='font-size: 15px; font-weight: 700; color: #FFFFFF !important;'>{esc(user['nume_firma'])}</div>
+        <div style='font-size: 11px; color: #CBD5E1 !important;'>{esc(user['email'])}</div>
     </div>
 """, unsafe_allow_html=True)
 
@@ -641,12 +721,19 @@ if stripe_key:
     stripe.api_key = stripe_key
     q_params = st.query_params
     if "stripe_session" in q_params:
-        sess_id = q_params["stripe_session"]
+        sess_id = str(q_params["stripe_session"])[:200]
+        st.query_params.pop("stripe_session", None)
         try:
             sess_obj = stripe.checkout.Session.retrieve(sess_id)
             sess_dict = sess_obj.to_dict() if hasattr(sess_obj, "to_dict") else dict(sess_obj)
-            if sess_dict.get("payment_status") == "paid":
-                meta = dict(sess_dict.get("metadata") or {})
+            meta = dict(sess_dict.get("metadata") or {})
+            # Plata trebuie să aparțină acestui cabinet și poate fi folosită o singură dată
+            apartine_cabinetului = str(meta.get("companie_id", "")) == str(companie_id)
+            if sess_dict.get("payment_status") != "paid" or not apartine_cabinetului:
+                baza_date.audit(companie_id, "checkout_respins", {"motiv": "neplatit_sau_alt_cabinet"})
+            elif not baza_date.marcheaza_checkout_procesat(companie_id, sess_id):
+                pass  # sesiune deja procesată: nu prelungim din nou abonamentul
+            else:
                 plan_ales = meta.get("plan", "starter")
                 limita_noua = int(meta.get("limita", 30))
                 exp_str = (datetime.now() + timedelta(days=30)).strftime("%d.%m.%Y")
@@ -656,14 +743,11 @@ if stripe_key:
                     data_expirare=exp_str,
                     stripe_subscription_id=str(sess_dict.get("subscription") or "")
                 )
-                st.query_params.pop("stripe_session", None)
-                st.success(f"Plata a fost confirmată! Planul {plan_ales.upper()} este activ până la {exp_str}.")
+                st.success(f"Plata a fost confirmată! Planul {plan_ales.upper()} este activ.")
                 detalii_comp = baza_date.obtine_detalii_companie(companie_id)
-            else:
-                st.query_params.pop("stripe_session", None)
         except Exception as se:
-            st.query_params.pop("stripe_session", None)
-            st.warning(f"Verificare plată în curs: {se}")
+            print(f"[stripe] verificare checkout: {type(se).__name__}: {se}")
+            st.warning("Nu am putut confirma încă plata. Dacă ai plătit, abonamentul se activează în câteva minute; altfel scrie-ne la suport@errata.ro.")
 
 if stripe_key and detalii_comp.get("plan") not in ("trial", "enterprise", "expirat"):
     sub_id = baza_date.obtine_subscription_id_companie(companie_id)
@@ -696,18 +780,13 @@ meniu = st.sidebar.radio(
 
 
 def _query_df(sql, params=()):
-    conn = baza_date.conectare()
-    cur = conn.cursor()
-    cur.execute(sql, params)
-    rows = cur.fetchall()
-    cols = [desc[0] for desc in cur.description] if cur.description else []
-    conn.close()
+    cols, rows = baza_date.interogare(companie_id, sql, params)
     return pd.DataFrame(rows, columns=cols)
 
 
 def incarca_dosare_firma():
     df_res = _query_df(
-        "SELECT * FROM dosare WHERE activ = 1 AND companie_id = ? ORDER BY id DESC",
+        "SELECT * FROM dosare WHERE activ = 1 AND companie_id = %s ORDER BY id DESC",
         (companie_id,)
     )
     if not df_res.empty and "institutie" in df_res.columns:
@@ -716,16 +795,19 @@ def incarca_dosare_firma():
 
 
 def incarca_alerte_firma():
+    # Doar ultima alertă a fiecărui dosar activ (DISTINCT ON folosește indexul alerte_companie_dosar_idx)
     query = """
-    SELECT a.*, d.nume_client, d.contact_client, d.institutie, d.stadiu, d.ultima_minuta 
-    FROM alerte a
-    LEFT JOIN dosare d ON a.numar_dosar = d.numar_dosar AND a.companie_id = d.companie_id
-    WHERE a.companie_id = ? 
-    ORDER BY a.id DESC
+    SELECT * FROM (
+        SELECT DISTINCT ON (a.numar_dosar)
+               a.*, d.nume_client, d.contact_client, d.institutie, d.stadiu, d.ultima_minuta
+          FROM alerte a
+          JOIN dosare d ON a.numar_dosar = d.numar_dosar AND a.companie_id = d.companie_id
+         WHERE a.companie_id = %s AND d.activ = 1
+         ORDER BY a.numar_dosar, a.id DESC
+    ) ultime
+    ORDER BY id DESC
     """
     df_a = _query_df(query, (companie_id,))
-    if not df_a.empty and "numar_dosar" in df_a.columns:
-        df_a = df_a.drop_duplicates(subset=["numar_dosar"], keep="first")
     return df_a
 
 
@@ -817,7 +899,7 @@ if meniu == "📊 Panou Monitorizare":
     st.markdown(f"""
         <div class="exec-header">
             <div>
-                <h1>Panou Executiv — {user['nume_firma']}</h1>
+                <h1>Panou Executiv — {esc(user['nume_firma'])}</h1>
                 <p>Supraveghere automată Portal Just, triaj procedural și generare termene</p>
             </div>
             <div>
@@ -858,9 +940,9 @@ if meniu == "📊 Panou Monitorizare":
     with col_btn:
         if st.button("🚀 Sincronizează Acum", use_container_width=True):
             with st.spinner("Se interoghează Portal Just și se analizează minutele..."):
-                nr_gasite = app.sincronizeaza_toate_dosarele(companie_id)
-            if getattr(app, "ULTIMELE_ERORI", None):
-                for er in app.ULTIMELE_ERORI:
+                nr_gasite, erori_sync = app.sincronizeaza_toate_dosarele(companie_id)
+            if erori_sync:
+                for er in erori_sync:
                     st.error(er)
             else:
                 st.success(f"Sincronizare finalizată! ({nr_gasite} actualizări noi detectate)")
@@ -919,14 +1001,14 @@ if meniu == "📊 Panou Monitorizare":
             cards_html.append(
                 f'<div class="mobile-dosar-card">'
                 f'<div class="mobile-dosar-top">'
-                f'<span class="mobile-dosar-nr">{r_d["numar_dosar"]}</span>'
-                f'<span class="mobile-dosar-inst">{r_d.get("institutie", "")}</span>'
+                f'<span class="mobile-dosar-nr">{esc(r_d["numar_dosar"])}</span>'
+                f'<span class="mobile-dosar-inst">{esc(r_d.get("institutie", ""))}</span>'
                 f'</div>'
                 f'<div class="mobile-dosar-meta">'
-                f'<strong>Client:</strong> {cl_txt} &bull; <strong>Stadiu:</strong> {st_txt}<br/>'
-                f'<strong>Obiect:</strong> {ob_txt}'
+                f'<strong>Client:</strong> {esc(cl_txt)} &bull; <strong>Stadiu:</strong> {esc(st_txt)}<br/>'
+                f'<strong>Obiect:</strong> {esc(ob_txt)}'
                 f'</div>'
-                f'<div class="mobile-dosar-minuta">{min_txt}</div>'
+                f'<div class="mobile-dosar-minuta">{esc(min_txt)}</div>'
                 f'</div>'
             )
         cards_html.append("</div>")
@@ -936,14 +1018,15 @@ if meniu == "📊 Panou Monitorizare":
         c_del1, c_del2 = st.columns([3, 1])
         with c_del1:
             lista_stergere = df["numar_dosar"].tolist() if "numar_dosar" in df.columns else []
-            dosar_ales_del = st.selectbox("🗑️ Elimină un dosar din monitorizare:", lista_stergere if lista_stergere else ["Niciun dosar"])
+            dosar_ales_del = st.selectbox("🗂️ Scoate un dosar din monitorizare (istoricul se păstrează):", lista_stergere if lista_stergere else ["Niciun dosar"])
+            confirmare_del = st.checkbox("Confirm scoaterea dosarului din monitorizare", key="chk_confirm_arhivare")
         with c_del2:
             st.write("")
             st.write("")
-            if st.button("Șterge Dosar", use_container_width=True):
+            if st.button("Arhivează dosarul", use_container_width=True, disabled=not confirmare_del):
                 if dosar_ales_del and dosar_ales_del != "Niciun dosar":
-                    baza_date.sterge_dosar(companie_id, dosar_ales_del)
-                    st.success(f"Dosarul {dosar_ales_del} a fost eliminat!")
+                    baza_date.arhiveaza_dosar(companie_id, dosar_ales_del)
+                    st.success(f"Dosarul {dosar_ales_del} a fost scos din monitorizare. Îl poți readăuga oricând.")
                     st.rerun()
     else:
         st.info("Portofoliul este gol. Folosește **📥 Import & Căutare Portal** pentru a adăuga dosare individual, prin listă sau după numele clientului.")
@@ -1106,11 +1189,7 @@ elif meniu == "⚖️ Triaj & Analiză AI":
     if not df_alerte.empty:
         c_filt1, c_filt2 = st.columns([2, 1.5])
         with c_filt1:
-            conn_sel = baza_date.conectare()
-            c_sel = conn_sel.cursor()
-            c_sel.execute("SELECT numar_dosar, nume_client FROM dosare WHERE companie_id = ?", (companie_id,))
-            dosare_disponibile = c_sel.fetchall()
-            conn_sel.close()
+            dosare_disponibile = baza_date.lista_dosare_selector(companie_id)
             map_nume = {"Toate dosarele din portofoliu": None}
             for nr, cl in dosare_disponibile:
                 map_nume[f"{nr} — {cl or 'Fără client'}"] = nr
@@ -1149,28 +1228,28 @@ elif meniu == "⚖️ Triaj & Analiză AI":
                 <div class="ai-card">
                     <div class="ai-card-header">
                         <div>
-                            <span class="dosar-tag">{row['numar_dosar']}</span>
+                            <span class="dosar-tag">{esc(row['numar_dosar'])}</span>
                             <span style="margin-left: 10px; font-weight: 600; font-size: 14px; color: #0F172A;">
-                                {inst_frumos}
+                                {esc(inst_frumos)}
                             </span>
                             <span style="margin-left: 8px; font-size: 13px; color: #64748B;">
-                                {('• ' + nume_cl_val) if nume_cl_val else ''}
+                                {('• ' + esc(nume_cl_val)) if nume_cl_val else ''}
                             </span>
                         </div>
                         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                             <span class="{prio_cls}">{prio_lbl}</span>
-                            <span class="prio-istoric" style="background:#0F172A;color:#E2C792;border:none;">{tip_sol_val}</span>
+                            <span class="prio-istoric" style="background:#0F172A;color:#E2C792;border:none;">{esc(tip_sol_val)}</span>
                         </div>
                     </div>
                     <div style="font-size: 13px; color: #475569; margin-bottom: 12px;">
-                        <strong>Următorul Eveniment Procedural:</strong> <span style="color: #0F172A; font-weight: 700;">{noul_t}</span>
+                        <strong>Următorul Eveniment Procedural:</strong> <span style="color: #0F172A; font-weight: 700;">{esc(noul_t)}</span>
                     </div>
                     <div class="sarcini-box"><strong>📌 Evaluare Procedurală & Sarcini Cabinet:</strong>
-{sarcini_curate}</div>
+{esc(sarcini_curate)}</div>
                     <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #64748B; margin-top: 12px;">
                         Notificare Client Pre-Generată:
                     </div>
-                    <div class="client-box">{mesaj_client_afis}</div>
+                    <div class="client-box">{esc(mesaj_client_afis)}</div>
                 </div>
             """, unsafe_allow_html=True)
 
@@ -1334,10 +1413,15 @@ elif meniu == "💳 Setări & Abonament":
                 with c_test_em:
                     test_em = st.form_submit_button("Trimite Email Test", use_container_width=True)
 
+                email_salvat_ok = False
                 if save_em or test_em:
-                    baza_date.actualizeaza_email_companie(companie_id, em_val)
-                    st.success("Adresa de email salvată!")
-                    if test_em and em_val.strip():
+                    try:
+                        baza_date.actualizeaza_email_companie(companie_id, em_val)
+                        email_salvat_ok = True
+                        st.success("Adresa de email salvată!")
+                    except ValueError as ve:
+                        st.error(str(ve))
+                    if email_salvat_ok and test_em and em_val.strip():
                         ok_e = notificari.trimite_notificare_email(
                             em_val.strip(), "TEST/2026", "Client Test", "Portal Errata",
                             {
@@ -1353,6 +1437,37 @@ elif meniu == "💳 Setări & Abonament":
                             st.info("Email de test trimis de pe alerte@errata.ro! Verifică Inbox-ul.")
                         else:
                             st.error("Verifică dacă RESEND_API_KEY este salvat și domeniul errata.ro este Verified în Resend.")
+
+    if not raw_em:
+        st.caption("ℹ️ Alertele pe email nu sunt încă active: salvează adresa de mai sus pentru a le porni.")
+
+    st.write("---")
+    st.subheader("🔒 Securitatea contului")
+    col_pw, col_sess = st.columns(2, gap="large")
+    with col_pw:
+        with st.container(border=True):
+            st.markdown("#### Schimbă parola")
+            with st.form("form_schimba_parola", border=False):
+                pw_cur = st.text_input("Parola curentă", type="password")
+                pw_new = st.text_input("Parola nouă", type="password", help="Minimum 10 caractere, litere și cifre/simboluri.")
+                pw_new2 = st.text_input("Confirmă parola nouă", type="password")
+                btn_pw = st.form_submit_button("Schimbă parola", use_container_width=True)
+            if btn_pw:
+                if pw_new != pw_new2:
+                    st.error("Parolele noi nu coincid.")
+                else:
+                    with st.spinner("Se actualizează parola..."):
+                        ok_pw, msg_pw = autentificare.schimba_parola(
+                            companie_id, user["email"], pw_cur, pw_new, st.session_state.get("token_sesiune")
+                        )
+                    (st.success if ok_pw else st.error)(msg_pw)
+    with col_sess:
+        with st.container(border=True):
+            st.markdown("#### Dispozitive conectate")
+            st.caption("Dacă ai folosit Errata pe un calculator care nu îți aparține, deconectează-te de peste tot.")
+            if st.button("Deconectează toate celelalte dispozitive", use_container_width=True):
+                autentificare.deconecteaza_peste_tot(companie_id, st.session_state.get("token_sesiune"))
+                st.success("Toate celelalte sesiuni au fost închise.")
 
     st.write("---")
     st.subheader("💎 Planuri & Facturare")

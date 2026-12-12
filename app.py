@@ -14,7 +14,6 @@ from datetime import datetime, date
 from dotenv import load_dotenv
 from anthropic import Anthropic
 import baza_date
-import calendar_sync
 import notificari
 
 load_dotenv()
@@ -342,23 +341,21 @@ Răspunde STRICT cu un obiect JSON valid, fără text în afara acoladelor:
 def _sterge_alerte_vechi_dosar(companie_id: int, numar_dosar: str):
     """Elimină analizele anterioare ale aceluiași dosar pentru a păstra doar varianta finală."""
     try:
-        conn = baza_date.conectare()
-        cur = conn.cursor()
-        cur.execute("DELETE FROM alerte WHERE companie_id = ? AND numar_dosar = ?", (companie_id, numar_dosar))
-        conn.commit()
-        conn.close()
+        baza_date.sterge_alerte_dosar(companie_id, numar_dosar)
     except Exception as e:
-        print(f"Avertisment ștergere alerte vechi: {e}")
-
-
-ULTIMELE_ERORI = []
+        print(f"Avertisment ștergere alerte vechi: {type(e).__name__}")
 
 
 def _proceseaza_un_dosar(comp_id, numar, client, ultima_minuta_db, forteaza_reanaliza=False):
     """Interoghează Portal Just pentru un dosar, actualizează BD și rulează analiza AI dacă e nouă sau forțată."""
     info = obtine_date_portal(numar)
     if not info:
-        return False, f"{numar}: Portal Just nu a returnat date (verifică formatul sau conexiunea WSDL)."
+        mesaj_err = f"{numar}: Portal Just nu a returnat date pentru acest număr (verifică numărul sau reîncearcă mai târziu)."
+        try:
+            baza_date.marcheaza_eroare_dosar(comp_id, numar, mesaj_err)
+        except Exception:
+            pass
+        return False, mesaj_err
 
     det_comp = baza_date.obtine_detalii_companie(comp_id) or {}
     nume_cabinet = str(det_comp.get("nume_firma") or "").strip()
@@ -456,18 +453,7 @@ def _proceseaza_un_dosar(comp_id, numar, client, ultima_minuta_db, forteaza_rean
                 analiza.get("mesaj_client")
             )
 
-            termen = analiza.get("noul_termen")
-            if termen and str(termen).lower() != "null":
-                try:
-                    if hasattr(calendar_sync, "creeaza_eveniment_ics"):
-                        calendar_sync.creeaza_eveniment_ics(numar, inst_str, termen)
-                    elif hasattr(calendar_sync, "genereaza_fisier_ics"):
-                        ics_data = calendar_sync.genereaza_fisier_ics(numar, inst_str, termen, sarcini_extinse)
-                        if ics_data:
-                            with open(f"Termen_{numar.replace('/', '_')}.ics", "wb") as f_ics:
-                                f_ics.write(ics_data)
-                except Exception as ce:
-                    print(f"Avertisment calendar_sync: {ce}")
+            # Fișierele .ics se generează la cerere în interfață; nu mai scriem date ale clienților pe disc.
 
             if not forteaza_reanaliza:
                 try:
@@ -500,19 +486,27 @@ def reanalizeaza_dosar_individual(companie_id: int, numar_dosar: str):
     return False, "Dosarul nu a fost găsit în portofoliul activ."
 
 
-def sincronizeaza_toate_dosarele(companie_id=None):
-    global ULTIMELE_ERORI
-    ULTIMELE_ERORI = []
+def sincronizeaza_toate_dosarele(companie_id):
+    """
+    Sincronizează dosarele active ale UNUI cabinet.
+    Întoarce (numar_actualizari, lista_erori). Erorile nu mai sunt păstrate într-o
+    variabilă globală, deci nu pot ajunge la alt cabinet.
+    """
+    erori = []
     dosare = baza_date.obtine_dosare_active(companie_id)
     if not dosare:
-        return 0
+        return 0, erori
 
     actualizari = 0
     for item in dosare:
         _, numar, client, _, ultima_minuta_db, comp_id = item
-        ok, err = _proceseaza_un_dosar(comp_id, numar, client, ultima_minuta_db, forteaza_reanaliza=False)
+        try:
+            ok, err = _proceseaza_un_dosar(comp_id, numar, client, ultima_minuta_db, forteaza_reanaliza=False)
+        except Exception as e:
+            ok, err = False, f"{numar}: eroare neașteptată la sincronizare ({type(e).__name__})."
+            print(f"[sync] {numar}: {type(e).__name__}: {e}")
         if ok:
             actualizari += 1
         if err:
-            ULTIMELE_ERORI.append(err)
-    return actualizari
+            erori.append(err)
+    return actualizari, erori
