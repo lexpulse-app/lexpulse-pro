@@ -31,4 +31,4 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RESEND_FROM_EMAIL: "Errata <alerte@errata.ro>"
         run: |
-          python -c "import baza_date, app; baza_date.init_db(); nr = app.sincronizeaza_toate_dosarele(); print(f'Sincronizare automata finalizata. Actualizari: {nr}')"
+          python scheduler.py --o-data
